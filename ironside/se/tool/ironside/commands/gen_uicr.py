@@ -24,13 +24,15 @@ except ImportError:
 
 # The UICR format version produced by this script
 UICR_FORMAT_VERSION_MAJOR = 2
-UICR_FORMAT_VERSION_MINOR = 0
+UICR_FORMAT_VERSION_MINOR = 1
 
 # Common values for representing enabled/disabled in the UICR format.
 ENABLED_VALUE = 0xFFFF_FFFF
 DISABLED_VALUE = 0xBD23_28A8
 PROTECTED_VALUE = ENABLED_VALUE  # UICR_PROTECTED = UICR_ENABLED per uicr_defs.h
 UNPROTECTED_VALUE = DISABLED_VALUE  # Unprotected uses the default erased value
+
+MAX_SNAPSHOT_REGIONS = 7  # Maximum number of snapshot regions supported
 
 KB_4 = 4096
 
@@ -194,6 +196,13 @@ class Secondary(c.LittleEndianStructure):
     ]
 
 
+class Snapshot(c.LittleEndianStructure):
+    _pack_ = 1
+    _fields_ = [
+        ("REGIONS", c.c_uint32 * MAX_SNAPSHOT_REGIONS),
+    ]
+
+
 class Uicr(c.LittleEndianStructure):
     _pack_ = 1
     _fields_ = [
@@ -211,7 +220,8 @@ class Uicr(c.LittleEndianStructure):
         ("PERIPHCONF", Periphconf),
         ("MPCCONF", Mpcconf),
         ("SECONDARY", Secondary),
-        ("PADDING", c.c_uint32 * 15),
+        ("RESERVED4", c.c_uint32 * 8),
+        ("SNAPSHOT", Snapshot),
     ]
 
 
@@ -600,7 +610,34 @@ def add_parser(subparsers: SubParsers) -> argparse.ArgumentParser:
         type=argparse.FileType("w", encoding="utf-8"),
         help="Path to write the secondary PERIPHCONF-only HEX file to",
     )
-
+    parser.add_argument(
+        "--snapshot-region-address",
+        dest="snapshot_region_addresses",
+        default=[],
+        action="append",
+        type=lambda s: int(s, 0),
+        help=(
+            "Absolute flash address of the start of a snapshot region "
+            "(decimal or 0x-prefixed hex). This must accompany --snapshot-region-size."
+            "Can be provided multiple times. Address-size pairs are aligned in order given, such "
+            "that the first --snapshot-region-address corresponds to the first "
+            "--snapshot-region-size option."
+        ),
+    )
+    parser.add_argument(
+        "--snapshot-region-size",
+        dest="snapshot_region_sizes",
+        default=[],
+        action="append",
+        type=lambda s: int(s, 0),
+        help=(
+            "Size in number of 4kB blocks of the snapshot region "
+            "(decimal or 0x-prefixed hex). This must accompany --snapshot-region-address."
+            "Can be provided multiple times. Address-size pairs are aligned in order given, such "
+            "that the first --snapshot-region-size corresponds to the first "
+            "--snapshot-region-address option."
+        ),
+    )
     return parser
 
 
@@ -805,6 +842,37 @@ def cmd_handler(args: argparse.Namespace) -> None:
                 uicr.SECONDARY.WDTSTART.ENABLE = ENABLED_VALUE
                 uicr.SECONDARY.WDTSTART.CRV = args.secondary_wdtstart_crv
                 uicr.SECONDARY.WDTSTART.INSTANCE = args.secondary_wdtstart_instance_code
+
+        if args.snapshot_region_addresses or args.snapshot_region_sizes:
+            if len(args.snapshot_region_addresses) != len(args.snapshot_region_sizes):
+                raise ScriptError(
+                    "The number of --snapshot-region-address and --snapshot-region-size options "
+                    f"must align; got {len(args.snapshot_region_addresses)} and "
+                    f"{len(args.snapshot_region_sizes)}, respectively"
+                )
+
+            if len(args.snapshot_region_addresses) > MAX_SNAPSHOT_REGIONS:
+                raise ScriptError(
+                    f"Number of snapshot regions ({len(args.snapshot_region_addresses)}) "
+                    f"exceeds maximum ({MAX_SNAPSHOT_REGIONS})"
+                )
+
+            for i, (address, size) in enumerate(
+                zip(args.snapshot_region_addresses, args.snapshot_region_sizes, strict=False)
+            ):
+                if address % 4096 != 0:
+                    raise ScriptError(
+                        f"Snapshot region address {address:#x} must be aligned to 4KB (4096 bytes)"
+                    )
+
+                if not (0 < size <= 255):
+                    raise ScriptError(
+                        "Snapshot region size must be greater than 0 and less than 255"
+                    )
+
+                uicr.SNAPSHOT.REGIONS[i] = (args.snapshot_region_addresses[i] & 0xFFFF_F000) | (
+                    args.snapshot_region_sizes[i] & 0x0000_0FFF
+                )
 
         # Create UICR hex object with final UICR data
         uicr_hex = IntelHex()
